@@ -2,8 +2,12 @@
  * motor-ia.js — Motor de emparejamiento con IA, todo dentro del móvil.
  *
  *   1. Primer plano: el motor clásico (emparejador.js) separa suelo y objetos
- *      y propone puntos dentro de cada mancha.
+ *      y propone puntos dentro de cada mancha. Si los calcetines están sobre una mesa o una
+ *      cama que no llena la foto, la superficie es la mesa y el suelo de alrededor no cuenta.
  *   2. SlimSAM recorta cada calcetín por separado aunque se toquen o estén arrugados.
+ *      Después se arregla lo que SAM suele dejar a medias: las dos mitades de un calcetín
+ *      grande se unen, las punteras y talones de otro color se añaden a su calcetín y las
+ *      máscaras que se parecen a la mesa o al suelo de otra parte de la foto se quitan.
  *   3. Cada calcetín se endereza, se "pliega" en un cuadrado y DINOv2 saca la huella
  *      de cada trozo de su dibujo (parches de 14x14 píxeles).
  *   4. Parecido entre dos calcetines: para cada trozo de A se busca el más parecido
@@ -27,10 +31,12 @@
     lado1: 1024,          // imagen para SlimSAM
     lado2: 2048,          // imagen para recortes y para mostrar
     espacio: 44,          // separación mínima entre puntos de consulta (px en lado1)
+    espacioExtra: 70,     // con superficie: puntos extra por la mesa, a esta distancia de los demás
     maxPorMancha: 12,
     lote: 16,
     areaMin: 0.0015, areaMax: 0.08,
     estabilidadMin: 0.85, iouMin: 0.75, dentroMin: 0.6, solape: 0.3,
+    dentroMinSup: 0.45,   // con superficie (mesa): un calcetín puede colgar por el canto
     cobertura: 0.6,       // parche válido si el calcetín cubre más del 60 %
     topFrac: 0.25,        // parte de los trozos que mejor encajan que cuenta para el parecido
     cobDelta: 0.1,        // un trozo "encaja" si se parece a B esto más que al resto de calcetines
@@ -45,6 +51,18 @@
     dobleDividir: 1.6,    // máscara así de grande respecto a un calcetín típico: pueden ser dos aunque sean del mismo color
     unoMax: 1.3,          // máscara hasta este tamaño respecto a un calcetín típico: es un calcetín (aunque tenga dos colores)
     bordeMax: 6,          // píxeles de máscara (a 1/4) tocando el borde: más es un mueble cortado
+    // Máscaras que no ganan como calcetín entero pero sirven para completar uno (puntera, talón)
+    // o para unir las dos mitades de uno grande
+    piezaMin: 0.0003, piezaEst: 0.85, piezaSc: 0.8, piezaDentro: 0.5,
+    mitadesEst: 0.9, mitadesSc: 0.9,  // nota mínima de la máscara entera que une dos mitades
+    completarEst: 0.88, completarSc: 0.85, completarMax: 1.8, // máscara más grande que contiene a la aceptada
+    piezaPegadaEst: 0.9, piezaPegadaSc: 0.85, // trozo (puntera) pegado a un calcetín
+    piezaMax: 0.5,        // el trozo, como mucho la mitad del calcetín
+    piezaContacto: 0.1,   // parte del trozo que tiene que tocar al calcetín
+    // Forma de un solo calcetín extendido (para no partir uno grande ni unir dos)
+    unoAlargamiento: 4.5, unoSolidez: 0.85, unoGrosor: 1.5,
+    // Máscara que se parece al fondo de otra parte de la foto (mesa, suelo): fuera
+    fondoSim: 0.9, fondoCeldasMin: 20,
     // Objetividad: cada celda de 16x16 px del mapa de SlimSAM se compara con su entorno (anillo de
     // 6 a 10 celdas). El suelo se parece a lo que tiene alrededor; un calcetín, no. Encuentra
     // calcetines que el color no separa del suelo (blancos sobre baldosa clara) y no se deja
@@ -151,20 +169,10 @@
 
   /**
    * Objetividad de cada celda (16x16 px de la imagen a 1024) a partir del mapa de SlimSAM
-   * (256 x 64 x 64): 1 - el parecido que alcanza el 25 % más parecido de su entorno.
+   * normalizado por celdas: 1 - el parecido que alcanza el 25 % más parecido de su entorno.
    */
-  function objetividad(e, hc, wc) {
+  function objetividad(F, hc, wc) {
     const C = 256, n = hc * wc;
-    const F = new Float32Array(n * C);
-    for (let y = 0; y < hc; y++) {
-      for (let x = 0; x < wc; x++) {
-        const o = (y * wc + x) * C;
-        let nn = 0;
-        for (let c = 0; c < C; c++) { const v = e[c * 4096 + y * 64 + x]; F[o + c] = v; nn += v * v; }
-        nn = 1 / Math.sqrt(nn || 1);
-        for (let c = 0; c < C; c++) F[o + c] *= nn;
-      }
-    }
     const offs = [];
     const r0 = CFG.objR0 * CFG.objR0, r1 = CFG.objR1 * CFG.objR1;
     for (let dy = -CFG.objR1; dy <= CFG.objR1; dy++) for (let dx = -CFG.objR1; dx <= CFG.objR1; dx++) {
@@ -210,7 +218,37 @@
     return res;
   }
 
-  async function recortarConSam(s, I1, fg, lab1, aviso) {
+  // Embeddings de SlimSAM normalizados por celda (16x16 px de la imagen a 1024)
+  function celdasNormalizadas(e, hc, wc) {
+    const C = 256, F = new Float32Array(hc * wc * C);
+    for (let y = 0; y < hc; y++) {
+      for (let x = 0; x < wc; x++) {
+        const o = (y * wc + x) * C;
+        let nn = 0;
+        for (let c = 0; c < C; c++) { const v = e[c * 4096 + y * 64 + x]; F[o + c] = v; nn += v * v; }
+        nn = 1 / Math.sqrt(nn || 1);
+        for (let c = 0; c < C; c++) F[o + c] *= nn;
+      }
+    }
+    return F;
+  }
+
+  // Reduce una máscara de la imagen a 1024 a la resolución de las máscaras de SAM (1/4)
+  function reducir(m, w, h, hh, ww) {
+    const o = new Uint8Array(hh * ww);
+    for (let y = 0; y < hh; y++) {
+      const sy = Math.min(h - 1, Math.floor(y * h / hh));
+      for (let x = 0; x < ww; x++) o[y * ww + x] = m[sy * w + Math.min(w - 1, Math.floor(x * w / ww))];
+    }
+    return o;
+  }
+
+  /**
+   * opciones: { sup (hay superficie: el primer plano ya es la mesa entera), semillas (dónde poner
+   * los puntos de consulta, si no es el primer plano), fondoColor (píxeles del color del fondo) }
+   */
+  async function recortarConSam(s, I1, fg, lab1, aviso, opciones) {
+    const op = opciones || {};
     const ort = ortGlobal();
     const { w, h, data } = I1;
     const N = 1024 * 1024;
@@ -227,19 +265,29 @@
     await pausa();
     const enc = await s.enc.run({ pixel_values: new ort.Tensor('float32', x, [1, 3, 1024, 1024]) });
     const emb = enc.image_embeddings, pos = enc.image_positional_embeddings;
-    const obj = objetividad(emb.data, Math.ceil(h / 16), Math.ceil(w / 16));
-    fg = unirPrimerPlano(fg, w, h, obj, Math.ceil(h / 16), Math.ceil(w / 16));
-
-    const hh = Math.ceil(h / 4), ww = Math.ceil(w / 4);
-    // primer plano a la resolución de las máscaras (vecino más próximo)
-    const fgLo = new Uint8Array(hh * ww);
-    for (let y = 0; y < hh; y++) {
-      const sy = Math.min(h - 1, Math.floor(y * h / hh));
-      for (let xx = 0; xx < ww; xx++) fgLo[y * ww + xx] = fg[sy * w + Math.min(w - 1, Math.floor(xx * w / ww))];
+    const hc = Math.ceil(h / 16), wc = Math.ceil(w / 16);
+    const celdas = celdasNormalizadas(emb.data, hc, wc);
+    let obj = null;
+    // con superficie, el primer plano ya es toda la mesa: la objetividad no añade nada
+    if (!op.sup) {
+      obj = objetividad(celdas, hc, wc);
+      fg = unirPrimerPlano(fg, w, h, obj, hc, wc);
     }
 
-    const puntos = puntosSemilla(fg, w, h);
-    const cands = [];
+    const hh = Math.ceil(h / 4), ww = Math.ceil(w / 4), total = hh * ww;
+    const fgLo = reducir(fg, w, h, hh, ww);
+
+    // con superficie, los puntos van a lo que no es del color de la mesa (si se repartieran por
+    // toda la mesa, los calcetines del canto se quedarían sin puntos)
+    const puntos = puntosSemilla(op.semillas || fg, w, h);
+    if (op.semillas) {
+      // y unos pocos más por el resto de la mesa, para los calcetines de su mismo color
+      const lejos2 = CFG.espacioExtra * CFG.espacioExtra;
+      for (const p of puntosSemilla(fg, w, h)) {
+        if (puntos.every((q) => (q.x - p.x) ** 2 + (q.y - p.y) ** 2 >= lejos2)) puntos.push(p);
+      }
+    }
+    const cands = [], todas = [];
     for (let i0 = 0; i0 < puntos.length; i0 += CFG.lote) {
       const lote = puntos.slice(i0, i0 + CFG.lote), B = lote.length;
       const pts = new Float32Array(B * 2);
@@ -270,19 +318,27 @@
               }
             }
           }
-          const est = mas1 / Math.max(1, menos1), sc = iou[k * 3 + j];
-          if (CFG.depurar) CFG.depurar.push({ x: lote[k].x, y: lote[k].y, j, area: a / (hh * ww), est, sc, dentro: dentro / Math.max(1, a), borde });
-          if (a < CFG.areaMin * hh * ww || a > CFG.areaMax * hh * ww) continue;
-          if (est < CFG.estabilidadMin || sc < CFG.iouMin) continue;
-          if (dentro / a < CFG.dentroMin || borde > CFG.bordeMax) continue;
-          const lo = new Float32Array(hh * ww), m = new Uint8Array(hh * ww);
+          const est = mas1 / Math.max(1, menos1), sc = iou[k * 3 + j], fr = dentro / Math.max(1, a);
+          if (CFG.depurar) CFG.depurar.push({ x: lote[k].x, y: lote[k].y, j, area: a / total, est, sc, dentro: fr, borde });
+          if (a > CFG.areaMax * total || borde > CFG.bordeMax) continue;
+          // calcetín entero
+          const fuerte = a >= CFG.areaMin * total && est >= CFG.estabilidadMin && sc >= CFG.iouMin && fr >= (op.sup ? CFG.dentroMinSup : CFG.dentroMin);
+          // trozo o calcetín entero que pierde frente a sus partes: sirve para completar (punteras,
+          // talones) o para unir las dos mitades de un calcetín
+          const pieza = a >= CFG.piezaMin * total && est >= CFG.piezaEst && sc >= CFG.piezaSc && fr >= CFG.piezaDentro;
+          if (!fuerte && !pieza) continue;
+          // logits en Int8 (x4): solo cuentan el signo y la interpolación, no la escala
+          const lo = new Int8Array(total), m = new Uint8Array(total);
           for (let y = 0; y < hh; y++) {
             for (let xx = 0; xx < ww; xx++) {
               const v = ms[off + y * 256 + xx];
-              lo[y * ww + xx] = v; m[y * ww + xx] = v > 0 ? 1 : 0;
+              lo[y * ww + xx] = Math.max(-127, Math.min(127, Math.round(v * 4)));
+              m[y * ww + xx] = v > 0 ? 1 : 0;
             }
           }
-          cands.push({ lo, m, a, s: sc * est });
+          const c = { lo, m, a, s: sc * est, est, sc };
+          todas.push(c);
+          if (fuerte) cands.push(c);
         }
       }
     }
@@ -297,14 +353,17 @@
     for (const c of cands) {
       let ok = true;
       for (const d of aceptadas) {
-        let inter = 0;
-        for (let i = 0; i < c.m.length; i++) inter += c.m[i] & d.m[i];
-        if (inter / Math.min(c.a, d.a) > CFG.solape) { ok = false; break; }
+        if (interseccion(c.m, d.m) / Math.min(c.a, d.a) > CFG.solape) { ok = false; break; }
       }
       if (ok) aceptadas.push(c);
     }
-    const final = dividirMezclas(unirTrozos(aceptadas, cands), cands, labLo(lab1, w, h, hh, ww), hh * ww);
-    return { mascaras: final, hh, ww, puntos: puntos.length };
+    const lab = labLo(lab1, w, h, hh, ww);
+    let res = unirMitades(aceptadas, todas, lab, ww, hh);
+    res = unirTrozos(res, cands);
+    res = completar(res, todas, ww, hh);
+    res = dividirMezclas(res, cands, lab, total, ww, hh);
+    if (op.fondoColor) res = quitarFondo(res, celdas, hc, wc, reducir(op.fondoColor, w, h, hh, ww), hh, ww);
+    return { mascaras: res, hh, ww, puntos: puntos.length };
   }
 
   // Color Lab medio por bloques de 4x4 (resolución de las máscaras)
@@ -327,10 +386,80 @@
     return n ? [l / n, a / n, b / n] : [0, 0, 0];
   }
 
+  const difColor = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+
   function interseccion(p, q) {
     let s = 0;
     for (let i = 0; i < p.length; i++) s += p[i] & q[i];
     return s;
+  }
+
+  /**
+   * Forma de una máscara: alargamiento (raíz del cociente de los ejes), solidez (superficie /
+   * superficie de su envolvente convexa) y grosor (radio del mayor círculo que cabe dentro).
+   */
+  function forma(c, ww, hh) {
+    if (c.forma) return c.forma;
+    const E = global.Emparejador, pix = [];
+    let mx = 0, my = 0;
+    for (let i = 0; i < c.m.length; i++) if (c.m[i]) { pix.push(i); mx += i % ww; my += (i / ww) | 0; }
+    const n = pix.length || 1;
+    mx /= n; my /= n;
+    let sxx = 0, syy = 0, sxy = 0;
+    for (const p of pix) { const dx = (p % ww) - mx, dy = ((p / ww) | 0) - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
+    const t = 0.5 * (sxx + syy), d = Math.sqrt(0.25 * (sxx - syy) ** 2 + sxy * sxy);
+    const alargamiento = Math.sqrt((t + d) / Math.max(1e-6, t - d));
+    const poli = E.envolvente(pix, ww);
+    let area2 = 0, per = 0;
+    for (let i = 0; i < poli.length; i++) {
+      const p = poli[i], q = poli[(i + 1) % poli.length];
+      area2 += p[0] * q[1] - q[0] * p[1];
+      per += Math.hypot(q[0] - p[0], q[1] - p[1]);
+    }
+    // el polígono pasa por el centro de los píxeles del borde: se le suma medio píxel alrededor
+    const solidez = pix.length / Math.max(1, Math.abs(area2) / 2 + per / 2 + 1);
+    const dt = E.edt(c.m, ww, hh, 0);
+    let g = 0;
+    for (const p of pix) if (dt[p] > g) g = dt[p];
+    c.forma = { alargamiento, solidez, grosor: Math.sqrt(g) };
+    return c.forma;
+  }
+
+  function grosorTipico(masks, ww, hh) {
+    if (!masks.length) return 0;
+    const g = masks.map((c) => forma(c, ww, hh).grosor).sort((p, q) => p - q);
+    return g[g.length >> 1];
+  }
+
+  // ¿Tiene la forma de un solo calcetín extendido? (no dos puestos en fila, en V o uno al lado del otro)
+  function formaDeUno(c, ww, hh, grosor) {
+    const f = forma(c, ww, hh);
+    return f.alargamiento <= CFG.unoAlargamiento && f.solidez >= CFG.unoSolidez &&
+      (!grosor || f.grosor <= CFG.unoGrosor * grosor);
+  }
+
+  // Un calcetín grande (de adulto entre calcetines de niño) o con un pliegue en el talón puede
+  // quedar en dos máscaras aceptadas, una por mitad. Si SAM también propuso el calcetín entero
+  // (con buena nota), las dos mitades son del mismo color y la máscara entera tiene forma de un
+  // solo calcetín, se usa la entera.
+  function unirMitades(aceptadas, todas, lab, ww, hh) {
+    let res = aceptadas.slice();
+    const grosor = grosorTipico(res, ww, hh);
+    const enteras = todas.filter((c) => c.est >= CFG.mitadesEst && c.sc >= CFG.mitadesSc && !res.includes(c))
+      .sort((p, q) => q.s - p.s);
+    for (const U of enteras) {
+      const dentro = res.filter((d) => d.a < U.a && interseccion(d.m, U.m) >= 0.85 * d.a);
+      if (dentro.length !== 2) continue;
+      const [D, E] = dentro;
+      if (D.a + E.a < 0.85 * U.a) continue;
+      if (res.some((d) => !dentro.includes(d) && interseccion(d.m, U.m) > CFG.solape * Math.min(d.a, U.a))) continue;
+      if (difColor(colorMedio(D.m, lab), colorMedio(E.m, lab)) >= CFG.difColorDividir) continue;
+      if (!formaDeUno(U, ww, hh, grosor)) continue;
+      U.entero = true;
+      res = res.filter((d) => !dentro.includes(d));
+      res.push(U);
+    }
+    return res;
   }
 
   // Un calcetín de dos colores (pie azul, caña blanca) puede quedar en dos máscaras aceptadas,
@@ -350,22 +479,87 @@
       if (fuera.length) continue;
       const cubre = dentro.reduce((t, d) => t + d.a, 0);
       if (cubre < 0.7 * U.a) continue;
+      if (dentro.some((d) => d.entero)) U.entero = true;
       res = res.filter((d) => !dentro.includes(d));
       res.push(U);
     }
     return res;
   }
 
+  /**
+   * Punteras y talones de otro color: SAM suele dar mejor nota a la máscara del cuerpo del
+   * calcetín que a la del calcetín entero, y la puntera se queda fuera.
+   *   1. Si SAM propuso una máscara que contiene a la aceptada, es algo más grande y no pisa a
+   *      ningún otro calcetín, se usa esa.
+   *   2. Los trozos que SAM recortó bien (la puntera sola) y que están pegados a un calcetín, sin
+   *      ser de ningún otro, se le añaden.
+   */
+  function completar(aceptadas, todas, ww, hh) {
+    const total = ww * hh;
+    let res = aceptadas.slice();
+    // 1. máscara entera más grande
+    for (let i = 0; i < res.length; i++) {
+      const D = res[i];
+      let mejor = null;
+      for (const U of todas) {
+        if (U === D || U.est < CFG.completarEst || U.sc < CFG.completarSc) continue;
+        if (U.a < 1.05 * D.a || U.a > CFG.completarMax * D.a) continue;
+        if (interseccion(U.m, D.m) < 0.9 * D.a) continue;
+        if (res.some((o, k) => k !== i && interseccion(o.m, U.m) > 0.05 * o.a)) continue;
+        if (!mejor || U.s > mejor.s) mejor = U;
+      }
+      if (mejor) res[i] = Object.assign({}, mejor, { entero: D.entero, forma: null });
+    }
+    // 2. trozos pegados
+    const ocupado = new Uint8Array(total);
+    for (const c of res) for (let i = 0; i < total; i++) if (c.m[i]) ocupado[i] = 1;
+    const anillos = res.map((c) => global.Emparejador.dilatar(c.m, ww, hh, 2));
+    const nuevos = res.map((c) => ({ m: Uint8Array.from(c.m), lo: Int8Array.from(c.lo), cambiado: false }));
+    const piezas = todas.filter((P) => P.est >= CFG.piezaPegadaEst && P.sc >= CFG.piezaPegadaSc).sort((p, q) => q.s - p.s);
+    for (const P of piezas) {
+      let libre = 0;
+      for (let i = 0; i < total; i++) if (P.m[i] && !ocupado[i]) libre++;
+      if (libre < 0.5 * P.a || libre < 4) continue;
+      // contacto con cada calcetín: píxeles del trozo en su anillo o dentro de él
+      let k1 = -1, c1 = 0, c2 = 0;
+      for (let k = 0; k < res.length; k++) {
+        if (P.a > CFG.piezaMax * res[k].a) continue;
+        let c = 0;
+        for (let i = 0; i < total; i++) if (P.m[i] && anillos[k][i]) c++;
+        if (c > c1) { c2 = c1; c1 = c; k1 = k; } else if (c > c2) c2 = c;
+      }
+      if (k1 < 0 || c1 < CFG.piezaContacto * P.a || c2 > 0.25 * c1) continue;
+      // no puede pisar a otro calcetín
+      if (res.some((o, k) => k !== k1 && interseccion(o.m, P.m) > 0.1 * P.a)) continue;
+      const nv = nuevos[k1];
+      for (let i = 0; i < total; i++) {
+        if (!P.m[i]) continue;
+        nv.m[i] = 1; ocupado[i] = 1;
+        if (P.lo[i] > nv.lo[i]) nv.lo[i] = P.lo[i];
+      }
+      nv.cambiado = true;
+    }
+    return res.map((c, k) => {
+      if (!nuevos[k].cambiado) return c;
+      let a = 0;
+      for (let i = 0; i < total; i++) a += nuevos[k].m[i];
+      return Object.assign({}, c, { m: nuevos[k].m, lo: nuevos[k].lo, a, forma: null });
+    });
+  }
+
   // Si una máscara aceptada es la suma de dos o más máscaras que SAM también propuso
   // por separado, puede ser que haya juntado dos calcetines. Se divide si cada parte tiene
   // tamaño de calcetín y, además, sus colores son claramente distintos o la máscara es tan
-  // grande como dos calcetines. Un calcetín de dos colores (pie azul y caña blanca) no se
+  // grande como dos calcetines y no tiene forma de un solo calcetín (uno de adulto entre
+  // calcetines de niño sí la tiene). Un calcetín de dos colores (pie azul y caña blanca) no se
   // divide: cada color es solo una parte del calcetín.
-  function dividirMezclas(aceptadas, cands, lab, total) {
+  function dividirMezclas(aceptadas, cands, lab, total, ww, hh) {
     const res = [];
     const areas = aceptadas.map((c) => c.a).sort((p, q) => p - q);
     const tipica = areas.length ? areas[areas.length >> 1] : 0;
+    const grosor = grosorTipico(aceptadas, ww, hh);
     for (const M of aceptadas) {
+      if (M.entero) { res.push(M); continue; }
       const partes = cands
         .filter((c) => c !== M && c.a >= 0.2 * M.a && c.a <= 0.85 * M.a)
         .filter((c) => interseccion(c.m, M.m) / c.a >= 0.9)
@@ -383,15 +577,69 @@
         const colores = elegidas.map((c) => colorMedio(c.m, lab));
         let maxDif = 0;
         for (let i = 0; i < colores.length; i++) for (let j = i + 1; j < colores.length; j++) {
-          maxDif = Math.max(maxDif, Math.hypot(colores[i][0] - colores[j][0], colores[i][1] - colores[j][1], colores[i][2] - colores[j][2]));
+          maxDif = Math.max(maxDif, difColor(colores[i], colores[j]));
         }
         const partesGrandes = elegidas.every((c) => c.a >= CFG.parteDividir * tipica);
+        const mismoColorUno = maxDif < CFG.difColorDividir && formaDeUno(M, ww, hh, grosor);
         dividir = cubre >= 0.75 * M.a && partesGrandes &&
-          (M.a >= CFG.dobleDividir * tipica || (M.a > CFG.unoMax * tipica && maxDif >= CFG.difColorDividir));
+          ((M.a >= CFG.dobleDividir * tipica && !mismoColorUno) || (M.a > CFG.unoMax * tipica && maxDif >= CFG.difColorDividir));
       }
       if (dividir) res.push(...elegidas);
       else res.push(M);
     }
+    return res;
+  }
+
+  /**
+   * Máscaras que son suelo o mesa (una tabla de la mesa entre dos calcetines, el suelo que asoma
+   * por el canto): sus celdas del mapa de SlimSAM se parecen mucho a las del fondo de otra parte
+   * de la foto (celdas del color del fondo sin ningún calcetín), y las de un calcetín no.
+   */
+  function quitarFondo(masks, celdas, hc, wc, fondoLo, hh, ww) {
+    if (!masks.length) return masks;
+    const C = 256, nc = hc * wc;
+    const cob = masks.map((c) => {
+      const v = new Float32Array(nc);
+      for (let i = 0; i < c.m.length; i++) if (c.m[i]) v[((i / ww) >> 2) * wc + ((i % ww) >> 2)]++;
+      for (let q = 0; q < nc; q++) v[q] /= 16;
+      return v;
+    });
+    // celdas de fondo: sin calcetín cerca y casi todas del color del fondo
+    const ocupada = new Uint8Array(nc), colorF = new Float32Array(nc);
+    for (const v of cob) for (let q = 0; q < nc; q++) if (v[q] > 0) ocupada[q] = 1;
+    for (let i = 0; i < fondoLo.length; i++) if (fondoLo[i]) colorF[((i / ww) >> 2) * wc + ((i % ww) >> 2)] += 1 / 16;
+    const cerca = global.Emparejador.dilatar(ocupada, wc, hc, 1);
+    const fondo = [];
+    for (let q = 0; q < nc; q++) if (!cerca[q] && colorF[q] >= 0.8) fondo.push(q);
+    if (fondo.length < CFG.fondoCeldasMin) return masks;
+    const res = [];
+    masks.forEach((c, k) => {
+      const suyas = [];
+      for (let q = 0; q < nc; q++) if (cob[k][q] >= 0.75) suyas.push(q);
+      if (!suyas.length) { res.push(c); return; }
+      // el fondo pegado a la máscara no cuenta (puede ser su propia continuación)
+      const m = new Uint8Array(nc);
+      for (let q = 0; q < nc; q++) if (cob[k][q] > 0) m[q] = 1;
+      const junto = global.Emparejador.dilatar(m, wc, hc, 3);
+      const lejos = fondo.filter((q) => !junto[q]);
+      if (lejos.length < CFG.fondoCeldasMin) { res.push(c); return; }
+      const mejores = new Float32Array(suyas.length);
+      suyas.forEach((q, t) => {
+        let mx = -1;
+        const o = q * C;
+        for (const f of lejos) {
+          const p = f * C;
+          let s = 0;
+          for (let d = 0; d < C; d++) s += celdas[o + d] * celdas[p + d];
+          if (s > mx) mx = s;
+        }
+        mejores[t] = mx;
+      });
+      mejores.sort();
+      const med = mejores[mejores.length >> 1];
+      if (CFG.depurar) CFG.depurar.push({ fondo: med, k });
+      if (med < CFG.fondoSim) res.push(c);
+    });
     return res;
   }
 
@@ -1020,8 +1268,18 @@
     const I1 = rasterizar(img, CFG.lado1), I2 = rasterizar(img, CFG.lado2);
     const E = global.Emparejador;
     const lab1 = E.aLab(I1.data, I1.w * I1.h);
-    const fg = E.segmentar(lab1, I1.w, I1.h).mascara;
-    const sam = await recortarConSam(s, I1, fg, lab1, aviso);
+    const fg0 = E.segmentar(lab1, I1.w, I1.h).mascara;
+    // calcetines encima de una mesa o una cama que no llena la foto
+    const sup = E.superficie ? E.superficie(lab1, I1.w, I1.h, fg0) : null;
+    const nI = I1.w * I1.h, fondoColor = new Uint8Array(nI);
+    let semillas = null;
+    for (let i = 0; i < nI; i++) fondoColor[i] = sup ? (sup.region[i] && !sup.dentro[i] ? 1 : 0) : (fg0[i] ? 0 : 1);
+    if (sup) {
+      // lo de encima de la mesa que no es de su color, limpio de motas, y lo que asoma por el canto
+      semillas = E.dilatar(E.erosionar(sup.dentro, I1.w, I1.h, 2), I1.w, I1.h, 2);
+      for (let i = 0; i < nI; i++) if (sup.obj[i] && !sup.region[i]) semillas[i] = 1;
+    }
+    const sam = await recortarConSam(s, I1, sup ? sup.obj : fg0, lab1, aviso, { sup: !!sup, semillas, fondoColor });
     const t2 = performance.now();
     aviso && aviso('Recortando calcetines…');
     await pausa();

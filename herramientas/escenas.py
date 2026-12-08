@@ -4,7 +4,8 @@ escenas.py — Monta fotos de prueba con recortes de calcetines reales sobre sue
 
 Cada escena lleva varias parejas (y algún calcetín suelto) sobre madera, sábana, baldosa o
 alfombra, con sombras, luz desigual, calcetines separados, que se tocan o que se montan, y
-escenas con muchos blancos u oscuros parecidos. Guarda, por escena:
+escenas con muchos blancos u oscuros parecidos. Con --mesa, el suelo es una mesa (o una cama) que
+no llena la foto, con otro suelo alrededor, y algún calcetín cuelga por el canto. Guarda, por escena:
   <id>.jpg        la foto
   <id>_etq.png    mapa de etiquetas (16 bits): 0 suelo, k = calcetín k del caso
   <id>.json       el caso, con el formato de banco-reales.js (+ "etiquetas")
@@ -15,7 +16,7 @@ calcetines de la misma pareja.
 
 Uso:
     pip install opencv-python numpy
-    python herramientas/escenas.py --recortes <carpeta> [--n 16] [--semilla 1] [-o herramientas/escenas]
+    python herramientas/escenas.py --recortes <carpeta> [--n 16] [--semilla 1] [--mesa] [-o herramientas/escenas]
     node herramientas/evaluar-escenas.js herramientas/escenas
 """
 import argparse, json, glob, os, random
@@ -127,8 +128,30 @@ def preparar_calcetin(foto, rng, largo):
     return img, m.astype(np.float32) / 255
 
 
-def escena(pares, rng, nombre, modo, tipo_fondo, n_pares, n_solos, sesgo):
+def mesa(rng):
+    """Tablero convexo (cuadrilátero algo torcido, como una mesa en perspectiva) que no llega a
+    los bordes de la foto: los calcetines van encima y el suelo de alrededor asoma por los lados."""
+    mx0, mx1 = rng.uniform(0.04, 0.14, 2) * W
+    my0, my1 = rng.uniform(0.03, 0.12, 2) * H
+    j = lambda: rng.uniform(-0.03, 0.03) * W
+    pts = np.array([[mx0 + j(), my0 + j()], [W - mx1 + j(), my0 + j()],
+                    [W - mx1 + j(), H - my1 + j()], [mx0 + j(), H - my1 + j()]], np.int32)
+    m = np.zeros((H, W), np.uint8)
+    cv2.fillConvexPoly(m, pts, 1)
+    return m > 0
+
+
+def escena(pares, rng, nombre, modo, tipo_fondo, n_pares, n_solos, sesgo, con_mesa=False):
     bg = fondo(tipo_fondo, rng)
+    tablero = None
+    if con_mesa:
+        # el suelo de alrededor es de otro tipo y, a menudo, más oscuro
+        otro = rng.choice([t for t in ['madera', 'alfombra', 'baldosa', 'sabana'] if t != tipo_fondo])
+        suelo = fondo(otro, rng) * rng.uniform(0.45, 0.9)
+        tablero = mesa(rng)
+        canto = cv2.dilate(tablero.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+        bg = np.where(tablero[..., None], bg, suelo)
+        bg[canto & ~tablero] *= 0.6  # canto de la mesa en sombra
     elegibles = list(range(len(pares)))
     if sesgo == 'blancos':
         elegibles = sorted(elegibles, key=lambda i: -pares[i]['L'] + 3 * pares[i]['croma'])[:22]
@@ -160,6 +183,9 @@ def escena(pares, rng, nombre, modo, tipo_fondo, n_pares, n_solos, sesgo):
             zona = etiquetas[y:y + h, x:x + w] > 0
             mb = m > 0.5
             inter = (zona & mb).sum()
+            # encima de la mesa; alguno puede colgar un poco por el canto
+            if tablero is not None and (tablero[y:y + h, x:x + w] & mb).sum() < 0.8 * mb.sum():
+                continue
             if modo == 'separados':
                 dil = cv2.dilate(mb.astype(np.uint8), np.ones((31, 31), np.uint8)) > 0
                 ok = not (zona & dil).any()
@@ -204,6 +230,7 @@ def main():
     ap.add_argument('-o', default=str(Path(__file__).resolve().parent / 'escenas'))
     ap.add_argument('--n', type=int, default=24)
     ap.add_argument('--semilla', type=int, default=1)
+    ap.add_argument('--mesa', action='store_true', help='calcetines sobre una mesa que no llena la foto')
     a = ap.parse_args()
     out = Path(a.o)
     out.mkdir(parents=True, exist_ok=True)
@@ -214,9 +241,9 @@ def main():
     modos = ['separados', 'tocando', 'tocando', 'montados']
     sesgos = ['mezcla', 'blancos', 'oscuros', 'mezcla']
     for i in range(a.n):
-        nombre = f'esc{a.semilla:02d}_{i:03d}'
+        nombre = f'{"mesa" if a.mesa else "esc"}{a.semilla:02d}_{i:03d}'
         tf, modo, sesgo = fondos[i % 4], modos[(i // 4) % 4], sesgos[(i // 2) % 4]
-        foto, etq, col = escena(pares, rng, nombre, modo, tf, int(rng.integers(5, 9)), int(rng.integers(0, 3)), sesgo)
+        foto, etq, col = escena(pares, rng, nombre, modo, tf, int(rng.integers(5, 9)), int(rng.integers(0, 3)), sesgo, a.mesa)
         cv2.imwrite(str(out / f'{nombre}.jpg'), foto, [cv2.IMWRITE_JPEG_QUALITY, 88])
         cv2.imwrite(str(out / f'{nombre}_etq.png'), etq.astype(np.uint16))
         calc = []

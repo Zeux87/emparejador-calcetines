@@ -261,6 +261,180 @@
     return Atb.map((b) => resolver(AtA, b));
   }
 
+  function cruz(o, a, b) { return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]); }
+
+  // Envolvente convexa (cadena monótona) de una región: con el primer y el último píxel de cada fila basta
+  function envolvente(pix, w) {
+    const filas = new Map();
+    for (const p of pix) {
+      const x = p % w, y = (p / w) | 0, f = filas.get(y);
+      if (!f) filas.set(y, [x, x]);
+      else { if (x < f[0]) f[0] = x; if (x > f[1]) f[1] = x; }
+    }
+    const pts = [];
+    for (const [y, [a, b]] of filas) { pts.push([a, y]); if (b !== a) pts.push([b, y]); }
+    pts.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+    if (pts.length < 3) return pts;
+    const inf = [], sup = [];
+    for (const p of pts) {
+      while (inf.length >= 2 && cruz(inf[inf.length - 2], inf[inf.length - 1], p) <= 0) inf.pop();
+      inf.push(p);
+    }
+    for (let i = pts.length - 1; i >= 0; i--) {
+      const p = pts[i];
+      while (sup.length >= 2 && cruz(sup[sup.length - 2], sup[sup.length - 1], p) <= 0) sup.pop();
+      sup.push(p);
+    }
+    inf.pop(); sup.pop();
+    return inf.concat(sup);
+  }
+
+  // Rellena un polígono convexo: para cada fila, entre el corte más a la izquierda y el más a la derecha
+  function rellenarPoligono(poli, w, h) {
+    const m = new Uint8Array(w * h);
+    if (poli.length < 3) return m;
+    let y0 = h, y1 = -1;
+    for (const p of poli) { if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; }
+    for (let y = Math.max(0, y0); y <= Math.min(h - 1, y1); y++) {
+      let xa = Infinity, xb = -Infinity;
+      for (let i = 0; i < poli.length; i++) {
+        const p = poli[i], q = poli[(i + 1) % poli.length];
+        if ((p[1] <= y && q[1] >= y) || (q[1] <= y && p[1] >= y)) {
+          if (p[1] === q[1]) { xa = Math.min(xa, p[0], q[0]); xb = Math.max(xb, p[0], q[0]); continue; }
+          const x = p[0] + (y - p[1]) * (q[0] - p[0]) / (q[1] - p[1]);
+          if (x < xa) xa = x; if (x > xb) xb = x;
+        }
+      }
+      for (let x = Math.max(0, Math.ceil(xa)); x <= Math.min(w - 1, Math.floor(xb)); x++) m[y * w + x] = 1;
+    }
+    return m;
+  }
+
+  function mayorComponente(m, w, h) {
+    const cs = etiquetar(m, w, h);
+    if (!cs.length) return null;
+    const G = cs.reduce((a, b) => (b.pix.length > a.pix.length ? b : a));
+    const o = new Uint8Array(w * h);
+    for (const p of G.pix) o[p] = 1;
+    return { m: o, pix: G.pix };
+  }
+
+  /**
+   * Calcetines encima de una mesa, una cama o una alfombra que no llena la foto: el borde de la
+   * foto es el suelo de alrededor, así que el modelo de fondo del borde no vale. La mesa entera
+   * sale como objeto, o un calcetín del color del suelo (gris sobre una mesa clara) sale como
+   * fondo, y el suelo que asoma junto a la mesa parece un calcetín.
+   * Se busca la superficie: de los colores más repetidos en el centro de la foto, el que forma la
+   * mancha conexa más grande, ajustado con su luz (polinomio), y su envolvente (una mesa es
+   * convexa; así entran los calcetines que asoman por el canto). El primer plano es toda la
+   * superficie (un calcetín claro sobre una mesa clara también cuenta; SlimSAM los separa y lo
+   * que parece mesa se quita después) y, fuera, solo lo pegado a algo de encima que no es del
+   * color de la superficie (una puntera que cuelga por el canto), no el suelo de alrededor.
+   * Devuelve { obj (primer plano), region (la superficie con lo que tiene encima), dentro (lo de
+   * encima que no es de su color), umbral } o null si la superficie llena la foto (el caso normal)
+   * o no hay ninguna clara.
+   */
+  function enSuperficie(Ls, As, Bs, obj0, w, h, rnd) {
+    const n = w * h;
+    // color más repetido en el centro de la foto (casillas de 4 unidades Lab)
+    const NB = 32, bin = (i) => {
+      const l = Math.max(0, Math.min(NB - 1, Math.floor(Ls[i] / 4)));
+      const a = Math.max(0, Math.min(NB - 1, Math.floor((As[i] + 64) / 4)));
+      const b = Math.max(0, Math.min(NB - 1, Math.floor((Bs[i] + 64) / 4)));
+      return (l * NB + a) * NB + b;
+    };
+    const hist = new Float32Array(NB * NB * NB);
+    for (let y = Math.floor(0.15 * h); y < Math.ceil(0.85 * h); y += 2) {
+      for (let x = Math.floor(0.15 * w); x < Math.ceil(0.85 * w); x += 2) hist[bin(y * w + x)]++;
+    }
+    // picos del histograma (suavizado 3x3x3), de más a menos repetido
+    const suave = new Float32Array(NB * NB * NB);
+    for (let l = 1; l < NB - 1; l++) for (let a = 1; a < NB - 1; a++) for (let b = 1; b < NB - 1; b++) {
+      let s = 0;
+      for (let dl = -1; dl <= 1; dl++) for (let da = -1; da <= 1; da++) for (let db = -1; db <= 1; db++) s += hist[((l + dl) * NB + a + da) * NB + b + db];
+      suave[(l * NB + a) * NB + b] = s;
+    }
+    const picos = [];
+    const orden = Array.from(suave.keys()).filter((i) => suave[i] > 0).sort((p, q) => suave[q] - suave[p]);
+    for (const i of orden) {
+      if (picos.length >= 5) break;
+      const l = (i / (NB * NB)) | 0, a = ((i / NB) | 0) % NB, b = i % NB;
+      if (picos.every((q) => Math.max(Math.abs(q[0] - l), Math.abs(q[1] - a), Math.abs(q[2] - b)) > 2)) picos.push([l, a, b]);
+    }
+    // la superficie es el color que forma la mancha conexa más grande (no el más repetido:
+    // muchos calcetines grises pueden sumar más que una mesa con vetas)
+    let S = null;
+    for (const [l, a, b] of picos) {
+      const cL0 = l * 4 + 2, cA0 = a * 4 - 62, cB0 = b * 4 - 62;
+      const ini = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        const dL = (Ls[i] - cL0) * 0.6, dA = As[i] - cA0, dB = Bs[i] - cB0;
+        ini[i] = dL * dL + dA * dA + dB * dB < 100 ? 1 : 0;
+      }
+      const c = mayorComponente(dilatar(erosionar(ini, w, h, 2), w, h, 2), w, h);
+      if (c && (!S || c.pix.length > S.pix.length)) S = c;
+    }
+    if (!S || S.pix.length < 0.15 * n) return null;
+    const dist = new Float32Array(n);
+    let umbral = 0;
+    for (let it = 0; it < 3; it++) {
+      const fondoM = it ? erosionar(S.m, w, h, 2) : S.m;
+      const [cL, cA, cB] = ajustarFondo([Ls, As, Bs], fondoM, w, h, rnd);
+      for (let y = 0; y < h; y++) {
+        const yn = y / h;
+        for (let x = 0; x < w; x++) {
+          const xn = x / w, i = y * w + x;
+          const b1 = xn, b2 = yn, b3 = xn * xn, b4 = xn * yn, b5 = yn * yn;
+          const dL = (Ls[i] - (cL[0] + cL[1] * b1 + cL[2] * b2 + cL[3] * b3 + cL[4] * b4 + cL[5] * b5)) * 0.6;
+          const dA = As[i] - (cA[0] + cA[1] * b1 + cA[2] * b2 + cA[3] * b3 + cA[4] * b4 + cA[5] * b5);
+          const dB = Bs[i] - (cB[0] + cB[1] * b1 + cB[2] * b2 + cB[3] * b3 + cB[4] * b4 + cB[5] * b5);
+          dist[i] = Math.sqrt(dL * dL + dA * dA + dB * dB);
+        }
+      }
+      let total = 0;
+      for (let i = 0; i < n; i++) total += fondoM[i];
+      const p = Math.min(1, 60000 / Math.max(1, total));
+      const muestra = [];
+      for (let i = 0; i < n; i++) if (fondoM[i] && (p >= 1 || rnd() < p)) muestra.push(dist[i]);
+      const med = mediana(muestra);
+      const mad = mediana(muestra.map((v) => Math.abs(v - med))) * 1.4826;
+      umbral = Math.min(15, Math.max(5, med + 8 * mad));
+      const sup = new Uint8Array(n);
+      for (let i = 0; i < n; i++) sup[i] = dist[i] <= umbral ? 1 : 0;
+      S = mayorComponente(dilatar(erosionar(sup, w, h, 3), w, h, 3), w, h);
+      if (!S || S.pix.length < 0.15 * n) return null;
+    }
+    const sLleno = rellenarAgujeros(S.m, w, h);
+    let aLleno = 0;
+    for (let i = 0; i < n; i++) aLleno += sLleno[i];
+    const env = rellenarPoligono(envolvente(S.pix, w), w, h);
+    let aEnv = 0;
+    for (let i = 0; i < n; i++) aEnv += env[i];
+    let region = env, aRegion = aEnv;
+    if (aLleno < 0.8 * aEnv) {
+      const r = Math.max(4, Math.round(0.05 * Math.min(w, h)));
+      region = rellenarAgujeros(erosionar(dilatar(sLleno, w, h, r), w, h, r), w, h);
+      aRegion = 0;
+      for (let i = 0; i < n; i++) aRegion += region[i];
+    }
+    if (aRegion > 0.9 * n || aRegion < 0.25 * n) return null;
+    // fuera de la superficie solo cuenta lo que está pegado a algo de dentro que no es del color
+    // de la superficie (una puntera que cuelga por el canto), no el suelo de alrededor
+    const dentro = new Uint8Array(n);
+    for (let i = 0; i < n; i++) dentro[i] = region[i] && dist[i] > umbral ? 1 : 0;
+    const cerca = dilatar(dentro, w, h, Math.max(4, Math.round(0.02 * Math.max(w, h))));
+    const obj = new Uint8Array(n);
+    for (let i = 0; i < n; i++) obj[i] = region[i] || (obj0[i] && cerca[i]) ? 1 : 0;
+    return { obj, region, dentro, umbral };
+  }
+
+  /** Primer plano para el motor con IA cuando los calcetines están sobre una mesa o una cama
+   *  que no llena la foto (ver enSuperficie). null si no es el caso. */
+  function superficie(lab, w, h, mascara) {
+    const Ls = desenfocar(lab.L, w, h, 2), As = desenfocar(lab.A, w, h, 2), Bs = desenfocar(lab.B, w, h, 2);
+    return enSuperficie(Ls, As, Bs, mascara, w, h, aleatorio(2));
+  }
+
   function segmentar(lab, w, h) {
     const n = w * h, rnd = aleatorio(1);
     const Ls = desenfocar(lab.L, w, h, 2), As = desenfocar(lab.A, w, h, 2), Bs = desenfocar(lab.B, w, h, 2);
@@ -705,7 +879,7 @@
     return { ancho: w, alto: h, calcetines, D, umbralSegmentacion: seg.umbral };
   }
 
-  const api = { MAX_LADO, analizar, emparejar, edt, dilatar, erosionar, aLab, segmentar, etiquetar };
+  const api = { MAX_LADO, analizar, emparejar, edt, dilatar, erosionar, aLab, segmentar, etiquetar, superficie, envolvente };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else global.Emparejador = api;
 })(typeof window !== 'undefined' ? window : globalThis);

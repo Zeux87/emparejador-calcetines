@@ -19,7 +19,10 @@ Cada vez que se sube un cambio a `main`, GitHub compila el APK solo. Lo encontra
 - Hace la foto con la cámara o la coge de la galería. Todo se procesa en el móvil, sin conexión (unos 10-25 s; la primera vez algo más porque carga los modelos).
 - **SlimSAM** (modelo de segmentación) recorta cada calcetín por separado, aunque estén arrugados o se toquen.
 - **Dónde hay calcetines**: además del color, se usa el propio mapa de SlimSAM: cada zona de la foto se compara con lo que tiene alrededor. El suelo se parece a su entorno y un calcetín no, así que encuentra calcetines blancos sobre baldosa clara y no se confunde con las juntas de las baldosas o de las tablas.
-- **Calcetines de dos colores** (pie azul y caña blanca, puntera de otro color): se quedan en una sola pieza. Una máscara solo se divide en dos si cada parte tiene tamaño de calcetín.
+- **Calcetines sobre una mesa o una cama** que no llena la foto: la app busca la superficie (el color que forma la mancha más grande en el centro de la foto y su contorno) y solo busca calcetines encima de ella o colgando por el canto. El suelo que asoma alrededor de la mesa ya no se toma por un calcetín, y un calcetín del color del suelo (gris sobre una mesa clara) ya no se pierde.
+- **Calcetines de dos colores** (pie azul y caña blanca, puntera de otro color): se quedan en una sola pieza. Una máscara solo se divide en dos si cada parte tiene tamaño de calcetín y no tiene forma de un solo calcetín extendido.
+- **Calcetines completos**: SlimSAM suele preferir el cuerpo del calcetín y dejar fuera la puntera o el talón de otro color. Si también recortó el calcetín entero, o la puntera sola pegada a él, se le añade. Un calcetín grande (de adulto entre calcetines de niño) que sale en dos mitades del mismo color se une si SlimSAM también lo vio entero y tiene forma de un solo calcetín.
+- **Trozos de mesa o de suelo**: se quitan las máscaras que, en el mapa de SlimSAM, se parecen mucho al fondo de otra parte de la foto. Antes podían emparejarse entre sí y salir como parejas falsas.
 - **DINOv2** (modelo de visión) saca la huella de cada trozo del dibujo del calcetín. Para comparar dos calcetines se mira, frente al resto de calcetines de la foto, el 25 % de trozos que mejor encajan (logos, rayas, tramas) y qué parte del calcetín entero encaja. Así cuenta el dibujo y no la forma con la que ha caído, y dos calcetines que solo comparten un detalle (el mismo logo o la misma puntera) no salen parecidos.
 - **Diferencias generales**: al parecido de DINOv2 se le resta cuando los calcetines se diferencian a simple vista: colores que uno tiene y el otro no (un gris liso frente a uno gris con franjas rojas) y distinta cantidad de dibujo (liso frente a rombos, rayas o tramas). Dentro de la misma foto también cuenta el tamaño: un calcetín liso negro de niño y uno de adulto no se emparejan.
 - Dos calcetines son pareja si cada uno es el más parecido del otro y el parecido supera el umbral.
@@ -70,11 +73,12 @@ El flujo de compilación pasa siempre el banco con unos casos sintéticos de con
 
 ## Banco de escenas con calcetines reales
 
-`herramientas/escenas.py` monta fotos de prueba con recortes de calcetines de verdad (una carpeta por pareja, con fondo negro) sobre suelos de madera, sábana, baldosa o alfombra, con sombras, luz desigual, calcetines que se tocan o se montan y muchos blancos u oscuros parecidos. Guarda también el mapa de qué píxel es de qué calcetín, y `herramientas/evaluar-escenas.js` mide, con los mismos modelos que el APK, el recorte (calcetines perdidos, unidos, partidos o suelo tomado por calcetín) y las parejas:
+`herramientas/escenas.py` monta fotos de prueba con recortes de calcetines de verdad (una carpeta por pareja, con fondo negro) sobre suelos de madera, sábana, baldosa o alfombra, con sombras, luz desigual, calcetines que se tocan o se montan y muchos blancos u oscuros parecidos. Con `--mesa`, los calcetines van sobre una mesa que no llena la foto, con otro suelo alrededor, y alguno cuelga por el canto. Guarda también el mapa de qué píxel es de qué calcetín, y `herramientas/evaluar-escenas.js` mide, con los mismos modelos que el APK, el recorte (calcetines perdidos, unidos, partidos, a medias o suelo tomado por calcetín) y las parejas:
 
 ```
 pip install opencv-python numpy
 python herramientas/escenas.py --recortes <carpeta de recortes> --n 16 --semilla 1 -o herramientas/escenas
+python herramientas/escenas.py --recortes <carpeta de recortes> --n 16 --semilla 2 --mesa -o herramientas/mesas
 npm install --no-save playwright
 node herramientas/evaluar-escenas.js herramientas/escenas
 ```
@@ -91,6 +95,18 @@ Los recortes no están en el repositorio. Con 64 escenas (910 calcetines, 421 pa
 | Parejas acertadas con 3 falsas como mucho (mejor umbral) | 165 | 245 |
 
 Casi todos los perdidos de la 1.0.9 eran calcetines claros sobre baldosa clara o con juntas marcadas.
+
+Con calcetines sobre una mesa (16 escenas `--mesa`, 246 calcetines, 113 parejas) y en las 24 escenas normales, la versión 1.0.11 frente a la siguiente (superficie, calcetines completos y trozos de fondo):
+
+| | Mesa 1.0.11 | Mesa nueva | Suelo 1.0.11 | Suelo nueva |
+|---|---|---|---|---|
+| Trozos de mesa o suelo tomados por calcetín | 184 | 4 | 0 | 0 |
+| Calcetines perdidos | 24 | 11 | 4 | 4 |
+| Parejas acertadas (umbral por defecto) | 55 | 52 | 65 | 63 |
+| Parejas falsas (umbral por defecto) | 43 | 0 | 2 | 2 |
+| Segundos por foto (en el PC) | 32,8 | 19,0 | 16,0 | 16,1 |
+
+Las parejas falsas de la 1.0.11 sobre mesa eran trozos de suelo emparejados entre sí. En las escenas los recortes de calcetín ya son completos (casi no hay punteras de otro color), así que la mejora en calcetines a medias se ha comprobado con una foto real: de 21 detectados (uno era suelo, uno estaba partido en dos y faltaba uno; 8 sin puntera o talón) a los 20 calcetines, 18 enteros.
 
 ## Banco de pruebas (motor básico)
 

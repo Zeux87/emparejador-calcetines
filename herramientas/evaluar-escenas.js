@@ -8,6 +8,7 @@
  *   uniones   calcetín detectado que se ha comido dos calcetines
  *   trozos    calcetín partido en dos o más detectados
  *   perdidos  calcetín que no se ha detectado
+ *   a medias  calcetín detectado del que se queda fuera más del 15 % (puntera, talón…)
  * Parejas: bien / mal (pareja propuesta que no lo es) con el umbral por defecto.
  *
  * Uso: node herramientas/evaluar-escenas.js [carpeta] [--umbral U] [--solo texto] [--guardar dir]
@@ -91,7 +92,7 @@ function segmentacion(gt, det, nG, nD) {
   const tamD = C.map((f) => f.reduce((a, b) => a + b, 0));
   const tamG = new Int32Array(nG + 1);
   for (let d = 0; d <= nD; d++) for (let g = 0; g <= nG; g++) tamG[g] += C[d][g];
-  const res = { fondo: [], uniones: [], trozos: [], perdidos: [], deDet: new Array(nD + 1).fill(-1) };
+  const res = { fondo: [], uniones: [], trozos: [], perdidos: [], medias: [], cobertura: [], deDet: new Array(nD + 1).fill(-1) };
   for (let d = 1; d <= nD; d++) {
     let mg = 0, mv = 0;
     for (let g = 1; g <= nG; g++) if (C[d][g] > mv) { mv = C[d][g]; mg = g; }
@@ -108,7 +109,13 @@ function segmentacion(gt, det, nG, nD) {
     if (partes.length >= 2) res.trozos.push({ g, partes });
     let tot = 0;
     for (let d = 1; d <= nD; d++) tot += C[d][g];
-    if (!res.deDet.includes(g)) res.perdidos.push(g);
+    if (!res.deDet.includes(g)) { res.perdidos.push(g); continue; }
+    // qué parte del calcetín recoge su detección (una puntera o un talón que se queda fuera)
+    let mejor = 0;
+    for (let d = 1; d <= nD; d++) if (res.deDet[d] === g && C[d][g] > mejor) mejor = C[d][g];
+    const cob = mejor / tamG[g];
+    res.cobertura.push(cob);
+    if (cob < 0.85) res.medias.push(g);
   }
   return res;
 }
@@ -129,7 +136,7 @@ function segmentacion(gt, det, nG, nD) {
   const pag = await nav.newPage();
   pag.on('pageerror', (e) => console.error('[página] ' + e.message));
   await pag.goto(url + '/__e.html');
-  const tot = { esperados: 0, detectados: 0, fondo: 0, uniones: 0, trozos: 0, perdidos: 0, parejas: 0, bien: 0, mal: 0, ms: 0 };
+  const tot = { esperados: 0, detectados: 0, fondo: 0, uniones: 0, trozos: 0, perdidos: 0, medias: 0, cob: 0, nCob: 0, parejas: 0, bien: 0, mal: 0, ms: 0 };
   const resultados = [];
   if (guardar) fs.mkdirSync(guardar, { recursive: true });
   for (const f of archivos) {
@@ -150,14 +157,15 @@ function segmentacion(gt, det, nG, nD) {
       else mal.push(`${x > 0 ? caso.calcetines[x - 1].nombre : 'd' + (p.a + 1)}+${y > 0 ? caso.calcetines[y - 1].nombre : 'd' + (p.b + 1)}(${p.parecido.toFixed(2)})`);
     }
     tot.esperados += nG; tot.detectados += det.n; tot.fondo += sg.fondo.length; tot.uniones += sg.uniones.length;
-    tot.trozos += sg.trozos.length; tot.perdidos += sg.perdidos.length; tot.parejas += buenas.size; tot.bien += bien; tot.mal += mal.length; tot.ms += det.tiempos.total;
+    tot.trozos += sg.trozos.length; tot.perdidos += sg.perdidos.length; tot.medias += sg.medias.length;
+    for (const c of sg.cobertura) { tot.cob += c; tot.nCob++; } tot.parejas += buenas.size; tot.bien += bien; tot.mal += mal.length; tot.ms += det.tiempos.total;
     const nm = (g) => caso.calcetines[g - 1].nombre;
-    console.log(`${caso.id} ${caso.fondo}/${caso.modo}/${caso.sesgo}: calc ${det.n}/${nG} fondo ${sg.fondo.length} uniones ${sg.uniones.length} trozos ${sg.trozos.length} perdidos ${sg.perdidos.length} | parejas ${bien}/${buenas.size} mal ${mal.length} ${mal.join(' ')} ${(det.tiempos.total / 1000).toFixed(0)}s` +
+    console.log(`${caso.id} ${caso.fondo}/${caso.modo}/${caso.sesgo}: calc ${det.n}/${nG} fondo ${sg.fondo.length} uniones ${sg.uniones.length} trozos ${sg.trozos.length} perdidos ${sg.perdidos.length} a medias ${sg.medias.length} | parejas ${bien}/${buenas.size} mal ${mal.length} ${mal.join(' ')} ${(det.tiempos.total / 1000).toFixed(0)}s` +
       (sg.uniones.length ? `\n   uniones: ${sg.uniones.map((u) => u.gts.map(nm).join('&')).join(', ')}` : '') +
       (sg.perdidos.length ? `\n   perdidos: ${sg.perdidos.map(nm).join(', ')}` : ''));
     resultados.push({ id: caso.id, sg: { fondo: sg.fondo, uniones: sg.uniones, trozos: sg.trozos, perdidos: sg.perdidos }, deDet: sg.deDet, n: det.n, bien, mal });
     if (guardar) fs.writeFileSync(path.join(guardar, caso.id + '.json'), JSON.stringify({ caso, det: { ...det, deDet: sg.deDet } }));
   }
   await nav.close(); srv.close();
-  console.log(`\nTOTAL ${archivos.length} casos · calcetines ${tot.detectados}/${tot.esperados} · fondo ${tot.fondo} · uniones ${tot.uniones} · trozos ${tot.trozos} · perdidos ${tot.perdidos} · parejas bien ${tot.bien}/${tot.parejas} · mal ${tot.mal} · ${(tot.ms / 1000 / archivos.length).toFixed(1)} s/foto`);
+  console.log(`\nTOTAL ${archivos.length} casos · calcetines ${tot.detectados}/${tot.esperados} · fondo ${tot.fondo} · uniones ${tot.uniones} · trozos ${tot.trozos} · perdidos ${tot.perdidos} · a medias ${tot.medias} (recogido ${(100 * tot.cob / Math.max(1, tot.nCob)).toFixed(1)} %) · parejas bien ${tot.bien}/${tot.parejas} · mal ${tot.mal} · ${(tot.ms / 1000 / archivos.length).toFixed(1)} s/foto`);
 })().catch((e) => { console.error(e); process.exit(2); });
