@@ -226,6 +226,7 @@
   <div class="pie-links">
     <span id="aprendido"></span>
     <span id="numCasos"></span>
+    <button id="btnReaprender" class="oculto">Volver a aprender con mis fotos</button>
     <button id="btnExportar">Exportar datos para mejorar</button>
   </div>
   <div class="pie">
@@ -367,6 +368,7 @@
     },
   };
   const nuevoId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const Reaprender = { activo: false };   // volviendo a analizar las fotos guardadas
   const indiceCajon = () => Almacen.get('cajon') || [];
   const indiceCatalogo = () => Almacen.get('catalogo') || [];
   const preferencias = () => Almacen.get('preferencias') || {};
@@ -449,6 +451,11 @@
         ? `Ajustado con ${aj.parejas} parejas confirmadas.`
         : `${aj.parejas} ${aj.parejas === 1 ? 'pareja confirmada' : 'parejas confirmadas'} (se ajusta a partir de 4).`)
       : '';
+    // si lo aprendido es de otra forma de medir, se puede recuperar volviendo a analizar las fotos
+    const rc = Almacen.get('recalculo');
+    const nSes = (Almacen.get('sesiones') || []).length;
+    const ofrecer = !Reaprender.activo && nSes >= 2 && !(aj && aj.parejas >= 4) && !(rc && rc.metrica === MotorIA.METRICA);
+    $('btnReaprender').classList.toggle('oculto', !ofrecer);
   }
 
   /* ---------------------------------------------------------- cargar foto */
@@ -1247,6 +1254,195 @@
     }
     Almacen.set('ajustes', { umbral: +mejorT.toFixed(3), parejas: confirmadas, sesiones: datos.length, errores: mejorErr, metrica: MotorIA.METRICA });
   }
+
+  /* ---------------------------------------------------------- volver a aprender con las fotos guardadas */
+  // Cuando cambia la forma de medir el parecido, lo aprendido con tus parejas confirmadas deja de
+  // valer (la escala es otra) y el ajuste vuelve a empezar. Pero cada foto guardada lleva la foto
+  // reducida, dónde estaba cada calcetín y con qué parejas te quedaste: se vuelven a analizar con
+  // el motor actual, por orden de fecha, y cada calcetín del cajón se toma de la foto en la que
+  // entró (con su huella guardada igual que en el cajón). La matriz nueva se guarda con los
+  // índices de entonces, así que tus parejas confirmadas siguen valiendo tal cual.
+
+  // A qué calcetín guardado corresponde cada calcetín detectado (o -1). Cada guardado, una vez.
+  function corresponderGuardados(guardados, det) {
+    const W = det.ancho, H = det.alto, lado = Math.max(W, H);
+    const cand = [];
+    det.calcetines.forEach((c, i) => {
+      const x = c.huella.etiqueta[0] / W, y = c.huella.etiqueta[1] / H;
+      guardados.forEach((v, j) => {
+        const dist = Math.hypot((x - v.centro[0]) * W, (y - v.centro[1]) * H);
+        let vale;
+        if (v.caja) {
+          const mg = 0.01;
+          vale = x >= v.caja[0] - mg && x <= v.caja[2] + mg && y >= v.caja[1] - mg && y <= v.caja[3] + mg;
+        } else {
+          vale = dist <= 0.06 * lado;
+        }
+        if (vale) cand.push({ i, j, dist });
+      });
+    });
+    cand.sort((p, q) => p.dist - q.dist);
+    const deDet = new Array(det.calcetines.length).fill(-1), usado = new Set();
+    for (const c of cand) {
+      if (deDet[c.i] >= 0 || usado.has(c.j)) continue;
+      deDet[c.i] = c.j; usado.add(c.j);
+    }
+    return deDet;
+  }
+
+  function lienzoDeFoto(dataUrl) {
+    return new Promise((ok, mal) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const w0 = img.naturalWidth, h0 = img.naturalHeight;
+          if (!w0 || !h0) throw new Error('vacía');
+          const s = Math.min(1, LADO_MAX / Math.max(w0, h0));
+          const c = document.createElement('canvas');
+          c.width = Math.max(1, Math.round(w0 * s)); c.height = Math.max(1, Math.round(h0 * s));
+          const ctx = c.getContext('2d');
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(img, 0, 0, c.width, c.height);
+          img.src = '';
+          ok(c);
+        } catch (e) { mal(e); }
+      };
+      img.onerror = () => mal(new Error('No se puede leer la foto guardada'));
+      img.src = dataUrl;
+    });
+  }
+
+  // Fotos guardadas que se pueden volver a analizar (las 40 últimas, como aprender()), por fecha
+  function fotosParaReaprender() {
+    const ids = (Almacen.get('sesiones') || []).slice(-40).map((e) => e.id);
+    return ids.length;
+  }
+
+  async function reaprender() {
+    if (Reaprender.activo) return;
+    Reaprender.activo = true;
+    $('btnReaprender').classList.add('oculto');
+    const res = { fotos: 0, fallos: 0, parejas: 0 };
+    const pantalla = (si) => { try { if (app && app.keepScreenOn) app.keepScreenOn(si); } catch (e) { /* nada */ } };
+    pantalla(true);
+    try {
+      cargando(true, 'Preparando tus fotos…');
+      await esperarPintado();
+      // las sesiones guardadas, y de qué foto salió cada calcetín que entró en el cajón
+      const ids = (Almacen.get('sesiones') || []).slice(-40).map((e) => e.id);
+      const sesiones = [];
+      const origen = new Map();   // id del calcetín del cajón -> 'sesión:índice'
+      for (const id of ids) {
+        const s = Almacen.get('ses_' + id);
+        if (!s) continue;
+        for (const a of s.alCajon || []) if (a && a.id != null && Number.isInteger(a.i)) origen.set(a.id, s.id + ':' + a.i);
+        if (s.motor !== 'ia' || !s.foto || !Array.isArray(s.calcetines) || !s.calcetines.length) continue;
+        // solo hace falta guardar de cada foto lo necesario; la foto se vuelve a leer al analizarla
+        sesiones.push({ id: s.id, fecha: s.fecha });
+      }
+      sesiones.sort((p, q) => String(p.fecha).localeCompare(String(q.fecha)));
+      // calcetines que alguna foto posterior tenía en el cajón: hay que guardar su huella
+      const necesarios = new Set();
+      for (const { id } of sesiones) {
+        const s = Almacen.get('ses_' + id);
+        for (const cid of (s && s.cajonIds) || []) if (origen.has(cid)) necesarios.add(origen.get(cid));
+      }
+      const huellasGuardadas = new Map();   // 'sesión:índice' -> { h, d } (como en el cajón)
+
+      for (let k = 0; k < sesiones.length; k++) {
+        const s = Almacen.get('ses_' + sesiones[k].id);
+        if (!s) continue;
+        const pre = `Foto ${k + 1} de ${sesiones.length}`;
+        const aviso = (t) => cargando(true, `${pre}: ${t}`);
+        aviso('Leyendo…');
+        await esperarPintado();
+        try {
+          const lienzo = await lienzoDeFoto(s.foto);
+          // el cajón de entonces, con las huellas de las fotos ya analizadas
+          const cajon = [], cajonDesc = [], usados = [];
+          (s.cajonIds || []).forEach((cid, pos) => {
+            const g = origen.has(cid) ? huellasGuardadas.get(origen.get(cid)) : null;
+            const h = g ? MotorIA.huellaDeGuardada(g.h) : null;
+            if (!h) return;
+            cajon.push(h);
+            cajonDesc.push(g.d ? MotorIA.descDeGuardado(g.d) : null);
+            usados.push(pos);
+          });
+          let r = await MotorIA.analizar(lienzo, { aviso, cajon, cajonDesc });
+          lienzo.width = lienzo.height = 1;
+          const nO = s.nFoto, nC = (s.cajonIds || []).length, N = nO + nC;
+          const deDet = corresponderGuardados(s.calcetines.slice(0, nO), r);
+          // índice en la matriz nueva de cada calcetín de entonces (o -1 si ahora no se ha visto)
+          const nuevo = new Array(N).fill(-1);
+          deDet.forEach((j, d) => { if (j >= 0) nuevo[j] = d; });
+          usados.forEach((pos, t) => { nuevo[nO + pos] = r.nFoto + t; });
+          // huellas de los calcetines de esta foto que luego estuvieron en el cajón
+          deDet.forEach((j, d) => {
+            const clave = s.id + ':' + j;
+            if (j >= 0 && necesarios.has(clave) && r.huellas[d]) {
+              huellasGuardadas.set(clave, {
+                h: MotorIA.huellaAGuardar(r.huellas[d]),
+                d: MotorIA.descAGuardar(r.descriptores ? r.descriptores[d] : null),
+              });
+            }
+          });
+          const redondear = (v) => (Number.isFinite(v) ? Math.round(v * 1000) / 1000 : null);
+          const S = [];
+          for (let i = 0; i < N; i++) {
+            const fila = new Array(N).fill(null), a = nuevo[i];
+            if (a >= 0 && r.S[a]) {
+              for (let j = 0; j < N; j++) {
+                const b = nuevo[j];
+                if (b >= 0 && j !== i) fila[j] = redondear(r.S[a][b]);
+              }
+            }
+            S.push(fila);
+          }
+          r = null;
+          const final = (s.final || []).filter((p) => Array.isArray(p) && p.length >= 2 && p[0] < N && p[1] < N).map(([a, b]) => [a, b]);
+          Almacen.set('apr_' + s.id, { S, nFoto: nO, final, metrica: MotorIA.METRICA, recalculada: new Date().toISOString() });
+          res.fotos++;
+          res.parejas += final.length;
+        } catch (e) {
+          console.error(e);
+          res.fallos++;
+        }
+      }
+      aprender();
+      Almacen.set('recalculo', { metrica: MotorIA.METRICA, fecha: new Date().toISOString(), fotos: res.fotos, fallos: res.fallos });
+    } catch (e) {
+      console.error(e);
+      res.error = true;
+    } finally {
+      Reaprender.activo = false;
+      pantalla(false);
+      cargando(false);
+    }
+    refrescarInicio();
+    const aj = Almacen.get('ajustes');
+    const ajustado = aj && aj.metrica === MotorIA.METRICA && aj.parejas >= 4;
+    const lineas = res.error
+      ? 'No se ha podido terminar. Puedes volver a intentarlo más tarde.'
+      : `He vuelto a analizar ${res.fotos} ${res.fotos === 1 ? 'foto' : 'fotos'}` +
+        (res.fallos ? ` (${res.fallos} no se ${res.fallos === 1 ? 'ha' : 'han'} podido leer)` : '') + '. ' +
+        (ajustado
+          ? `El umbral se ha ajustado con ${aj.parejas} parejas confirmadas.`
+          : `Hay ${res.parejas} ${res.parejas === 1 ? 'pareja confirmada' : 'parejas confirmadas'}: hacen falta al menos 4 para ajustar el umbral.`);
+    abrirModal('Aprendizaje recuperado', `<div>${esc(lineas)}</div>`, [{ texto: 'Vale', clase: 'principal' }]);
+  }
+
+  $('btnReaprender').onclick = () => {
+    if (Reaprender.activo) return;
+    if (!(window.MotorIA && window.ort)) { toast('El motor con IA no está disponible.'); return; }
+    const n = fotosParaReaprender();
+    const min = Math.max(1, Math.round(n * 40 / 60));
+    abrirModal('Volver a aprender con tus fotos',
+      `<div>La forma de medir el parecido ha cambiado y lo aprendido con tus parejas confirmadas ya no vale. ` +
+      `Puedo volver a analizar tus ${n} fotos guardadas con el motor nuevo y recuperar ese aprendizaje sin hacer fotos nuevas.</div>` +
+      `<div style="margin-top:8px">Tarda unos ${min} min. Deja la app abierta mientras tanto.</div>`,
+      [{ texto: 'Ahora no' }, { texto: 'Empezar', clase: 'principal', accion: () => { reaprender(); } }]);
+  };
 
   /* ---------------------------------------------------------- pantalla del cajón */
   // Selección de varios: con «Seleccionar» o manteniendo pulsada una ficha

@@ -32,7 +32,7 @@ Cada vez que se sube un cambio a `main`, GitHub compila el APK solo. Lo encontra
 - **Parejas conocidas**: al pulsar **Hecho**, cada pareja confirmada se recuerda en el móvil (miniatura y huella de uno de los dos calcetines). Si más adelante un calcetín de una pareja conocida sale solo en una foto, la app lo reconoce, enseña de cuál es y avisa de que falta el otro; si va al cajón, hereda el nombre. Una pareja que ya se conocía no se duplica: suma una vista. Desde la pantalla **Parejas conocidas** se les puede poner nombre o borrarlas. Las parejas conocidas solo sirven para reconocer: no cambian qué calcetines de la foto se emparejan.
 - **Revisar dudosas**: las parejas justas (con **?**) se revisan una a una con los dos calcetines lado a lado: **Sí, son pareja**, **No lo son** o **No lo sé**. Una pareja rechazada no se vuelve a proponer en esa foto, y lo que decidas cuenta para el ajuste del umbral.
 - **Casos de prueba**: al pulsar **Hecho** se puede marcar «Guardar la foto como caso de prueba». La foto entera y las parejas dadas por buenas se guardan para medir el acierto del motor con fotos reales (ver «Banco de pruebas con fotos reales»).
-- **Aprende de tus correcciones**: cada vez que pulsas **Hecho** se guardan las parejas confirmadas (con tus correcciones). A partir de 4 parejas confirmadas, la app ajusta el umbral de parecido al que mejor habría acertado con tus calcetines; una pareja falsa cuenta doble que una que no vio. Cuando cambia la forma de medir el parecido, el ajuste vuelve a empezar (las fotos anteriores tienen otra escala).
+- **Aprende de tus correcciones**: cada vez que pulsas **Hecho** se guardan las parejas confirmadas (con tus correcciones). A partir de 4 parejas confirmadas, la app ajusta el umbral de parecido al que mejor habría acertado con tus calcetines; una pareja falsa cuenta doble que una que no vio. Cuando cambia la forma de medir el parecido, el ajuste vuelve a empezar (las fotos anteriores tienen otra escala), pero en la pantalla de inicio aparece **Volver a aprender con mis fotos**: vuelve a analizar con el motor nuevo las fotos guardadas (por orden de fecha, con el cajón que había en cada una) y recupera el ajuste con las parejas que ya habías confirmado, sin hacer fotos nuevas. Tarda unos 40 s por foto y mantiene la pantalla encendida mientras tanto.
 - **Exportar datos para mejorar**: genera un JSON con las fotos guardadas, las parejas confirmadas y el cajón, para compartirlo y ajustar el motor con fotos reales.
 - **Exigencia** (Estricta / Normal / Flexible): cuánto se tienen que parecer dos calcetines para emparejarlos.
 - **Corregir**: toca un calcetín y luego su pareja; o selecciónalo y pulsa **Separar**.
@@ -60,12 +60,16 @@ Mide cuántas parejas acierta el motor con IA en fotos de verdad, con los mismos
 3. Importa los casos y pasa el banco:
 
 ```
-node herramientas/importar-casos.js calcetines-datos-AAAA-MM-DD.json
+node herramientas/importar-casos.js calcetines-datos-AAAA-MM-DD.json --todas
 npm install --no-save playwright
 node herramientas/banco-reales.js --barrido
 ```
 
-`banco-reales.js` abre la app en Chrome sin ventana, analiza cada foto y compara las parejas con las guardadas. Necesita los modelos en `app/src/main/assets/modelos/` y onnxruntime-web en `app/src/main/assets/ort/` (los pasos están en el flujo de compilación). Con `--barrido` enseña los fallos con cada umbral. No usa el cajón ni las parejas conocidas.
+Sin `--todas` solo se importan las fotos marcadas como caso de prueba. Con `--todas` entran también las demás fotos en las que pulsaste **Hecho** (la app guarda de todas la foto reducida, dónde estaba cada calcetín y las parejas con las que te quedaste), y las parejas que la app propuso y deshiciste se apuntan para ver si se repiten.
+
+`banco-reales.js` abre la app en Chrome sin ventana, analiza cada foto y compara las parejas con las guardadas. Necesita los modelos en `app/src/main/assets/modelos/` y onnxruntime-web en `app/src/main/assets/ort/` (los pasos están en el flujo de compilación). Con `--barrido` enseña los aciertos y fallos con cada umbral.
+
+**El cajón también se mide.** Cada caso apunta qué calcetines había en el cajón y de qué foto salieron. El banco analiza las fotos por orden de fecha y toma cada calcetín del cajón de la foto en la que entró, con la huella guardada igual que en el móvil, así que mide también las parejas con el cajón (en el uso normal son la mayoría: en las fotos exportadas hasta diciembre de 2026, 23 de las 27 parejas confirmadas). Con `--sin-cajon` mide solo las parejas dentro de cada foto. No usa las parejas conocidas.
 
 Los casos se guardan en `herramientas/casos-reales/`, que **no se sube** al repositorio (son fotos de tu casa y el repositorio es público). Si se suben, el flujo de compilación pasa el banco con ellos en cada versión.
 

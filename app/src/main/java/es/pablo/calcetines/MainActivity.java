@@ -15,6 +15,7 @@ import android.provider.Settings;
 import android.util.Base64;
 import android.util.JsonWriter;
 import android.view.View;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
@@ -814,6 +815,15 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String takeNotice() {
             return tomarAvisoPendiente();
+        }
+
+        // Mantiene la pantalla encendida mientras dura un trabajo largo (volver a analizar fotos)
+        @JavascriptInterface
+        public void keepScreenOn(boolean si) {
+            runOnUiThread(() -> {
+                if (si) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            });
         }
     }
 }
